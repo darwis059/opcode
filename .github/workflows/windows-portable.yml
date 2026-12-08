@@ -1,0 +1,73 @@
+name: Build Windows x64 portable
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target
+      RUST_TARGET: x86_64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install frontend dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build Opcode
+        run: bun run tauri build --no-bundle --target $env:RUST_TARGET -- --locked
+
+      - name: Verify and package the executable
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:CARGO_TARGET_DIR "$env:RUST_TARGET/release/opcode.exe"
+          $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($exe))
+          try {
+            $reader.BaseStream.Position = 0x3c
+            $reader.BaseStream.Position = $reader.ReadInt32()
+            if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+              throw "Expected a Windows x64 PE executable"
+            }
+          } finally {
+            $reader.Dispose()
+          }
+
+          $package = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/opcode-portable"
+          Copy-Item -LiteralPath $exe, LICENSE -Destination $package.FullName
+          @(
+            'Extract the ZIP and run opcode.exe.'
+            'Requires Microsoft Edge WebView2 Runtime and the Claude Code CLI.'
+            'Opcode and Claude Code use their standard user profile locations.'
+            "Source: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA"
+          ) | Set-Content -Path "$($package.FullName)/README.txt"
+
+          New-Item -ItemType Directory -Path artifacts | Out-Null
+          $zip = 'opcode-windows-x64-portable.zip'
+          Compress-Archive -Path "$($package.FullName)/*" -DestinationPath "artifacts/$zip"
+          $hash = (Get-FileHash -Algorithm SHA256 "artifacts/$zip").Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content -Encoding ascii "artifacts/$zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opcode-windows-x64-portable
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 0
